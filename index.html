@@ -2891,8 +2891,10 @@ const UI = {
   },
 
   // ── Modal genérico ─────────────────────────────────────────────────
-  abrirModal(html, { ancho = 560, alCerrar = null } = {}) {
+  // fijo: true → solo se cierra con sus botones (✕, Cancelar, Guardar), no con clic fuera ni Escape.
+  abrirModal(html, { ancho = 560, alCerrar = null, fijo = false } = {}) {
     const capa = document.getElementById('modal');
+    UI._modalFijo = fijo;
     capa.innerHTML = `<div class="modal" role="dialog" aria-modal="true" style="max-width:${ancho}px">${html}</div>`;
     capa.hidden = false;
     UI._alCerrar = alCerrar;
@@ -2904,6 +2906,7 @@ const UI = {
     if (capa.hidden) return;
     capa.hidden = true;
     capa.innerHTML = '';
+    UI._modalFijo = false;
     const fn = UI._alCerrar; UI._alCerrar = null;
     fn?.();
   },
@@ -6555,7 +6558,7 @@ const TareaModal = {
           <button type="button" class="btn" data-accion="cerrar-modal">${editable ? 'Cancelar' : 'Cerrar'}</button>
           ${editable ? `<button type="submit" class="btn btn-primario" id="btn-guardar">${id ? 'Guardar cambios' : 'Crear tarea'}</button>` : ''}
         </footer>
-      </form>`, { ancho: id ? 900 : 640 });
+      </form>`, { ancho: id ? 900 : 640, fijo: true });
 
     this._editable = editable;
     this._pintarChecklist();
@@ -8050,7 +8053,7 @@ const Acciones = {
 document.addEventListener('click', e => {
   const el = e.target.closest('[data-accion]');
   if (!el) {
-    if (e.target.id === 'modal') UI.cerrarModal();
+    if (e.target.id === 'modal' && !UI._modalFijo) UI.cerrarModal();
     return;
   }
   const fn = Acciones[el.dataset.accion] || Vistas[App.estado.vista]?.acciones?.[el.dataset.accion] || TareaModal.acciones[el.dataset.accion];
@@ -8130,7 +8133,7 @@ addEventListener('resize', () => { cancelAnimationFrame(_navMedida); _navMedida 
 document.fonts?.ready.then(() => App._ajustarNav());
 
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape') { UI.cerrarModal(); document.body.classList.remove('menu-abierto'); return; }
+  if (e.key === 'Escape') { if (!UI._modalFijo) UI.cerrarModal(); document.body.classList.remove('menu-abierto'); return; }
   const escribiendo = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName) || document.activeElement?.isContentEditable;
   if (!escribiendo && App.estado.perfil && document.getElementById('modal').hidden && e.key.toLowerCase() === 'n' && !e.ctrlKey && !e.metaKey && !e.altKey) {
     e.preventDefault();
