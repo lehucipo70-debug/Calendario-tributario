@@ -973,7 +973,7 @@ input[type="range"] { accent-color: var(--acento); padding: 0; border: none; box
 }
 
 </style>
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.46.1/dist/umd/supabase.js"></script>
 </head>
 <body>
 <canvas id="fondo-canvas" aria-hidden="true"></canvas>
@@ -1599,6 +1599,9 @@ class SupabaseStore {
     if (!window.supabase?.createClient) throw new ErrorDatos('No se pudo cargar la librería de Supabase. Revisa tu conexión a internet.');
     this.sb = window.supabase.createClient(CONFIG.SUPABASE_URL, CONFIG.SUPABASE_ANON_KEY, {
       auth: { autoRefreshToken: true, persistSession: true },
+      // Latido del tiempo real en un Web Worker: con la pestaña en segundo plano el navegador
+      // frena los temporizadores de la página y, sin latido, el servidor cierra la conexión.
+      realtime: { worker: true },
     });
   }
 
@@ -7904,7 +7907,8 @@ const App = {
   _refrescando: false,
   _ultimoRefresco: 0,
   async refrescar({ forzar = false } = {}) {
-    if (!this.estado.perfil || this._refrescando || document.hidden) return;
+    // También en segundo plano: es lo que hace llegar los avisos con la pestaña abierta pero sin mirarla.
+    if (!this.estado.perfil || this._refrescando) return;
     if (!forzar && Date.now() - this._ultimoRefresco < 10000) return;
     this._refrescando = true;
     this._ultimoRefresco = Date.now();
