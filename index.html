@@ -974,6 +974,10 @@ input[type="range"] { accent-color: var(--acento); padding: 0; border: none; box
 
 </style>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.46.1/dist/umd/supabase.js"></script>
+<script>
+  // Si jsDelivr no responde (caído o bloqueado en la red), se usa otro CDN con la misma versión.
+  window.supabase || document.write('<script src="https://unpkg.com/@supabase/supabase-js@2.46.1/dist/umd/supabase.js"><\/script>');
+</script>
 </head>
 <body>
 <canvas id="fondo-canvas" aria-hidden="true"></canvas>
@@ -1082,7 +1086,8 @@ const CONFIG = {
 
   DIAS_ALERTA: 3,          // "por vencer" = vence dentro de N días
   MINUTOS_AVISOS: 30,      // cada cuánto se revisan los vencimientos para los avisos de escritorio
-  SEGUNDOS_REFRESCO: 60,   // cada cuánto se resincronizan las tareas en segundo plano (respaldo del tiempo real)
+  SEGUNDOS_REFRESCO: 60,   // cada cuánto se revisa si algo cambió (consulta liviana; respaldo del tiempo real)
+  MINUTOS_RESINCRONIZACION: 30, // cada cuánto se vuelven a leer completas las tareas y los clientes (red de seguridad)
   SEMANAS_TENDENCIA: 12,   // semanas en la gráfica de tendencia
   LIMITE_LISTA: 300,       // filas visibles en la vista Lista antes de "Ver más"
   FONDO_EN_APP: 0.6,       // intensidad de la ola de partículas dentro de la aplicación (0 = sin fondo, 1 = como en el inicio)
@@ -1673,6 +1678,40 @@ class SupabaseStore {
     // Pausa del cronómetro: disponible si ya se ejecutó supabase/pausa.sql
     if (todas.length) this.conPausa = 'pausada_at' in todas[0];
     return todas.map(normalizarTarea);
+  }
+
+  // ── Sincronización incremental ──────────────────────────────────
+  // Resumen liviano de una tabla: cuántas filas ve el usuario y su última modificación.
+  // Son dos consultas de pocos bytes; null si la tabla no tiene updated_at.
+  async resumen(tabla) {
+    const [c, u] = await Promise.all([
+      this.sb.from(tabla).select('id', { count: 'exact', head: true }),
+      this.sb.from(tabla).select('updated_at').order('updated_at', { ascending: false, nullsFirst: false }).limit(1),
+    ]);
+    if (c.error || u.error) return null;
+    return { total: c.count ?? 0, ultima: u.data?.[0]?.updated_at || null };
+  }
+
+  // Filas modificadas desde un momento (incluido).
+  async cambiadasDesde(tabla, desde) {
+    const todas = [];
+    for (let i = 0; ; i += 1000) {
+      const { data, error } = await this.sb.from(tabla).select('*').gte('updated_at', desde).order('updated_at').order('id').range(i, i + 999);
+      if (error) throw this._error(error, 'leer los cambios');
+      todas.push(...data);
+      if (data.length < 1000) return todas;
+    }
+  }
+
+  // Solo los id visibles (para saber cuáles se borraron o dejaron de ser visibles).
+  async ids(tabla) {
+    const todos = [];
+    for (let i = 0; ; i += 1000) {
+      const { data, error } = await this.sb.from(tabla).select('id').order('id').range(i, i + 999);
+      if (error) throw this._error(error, 'leer los cambios');
+      todos.push(...data.map(x => x.id));
+      if (data.length < 1000) return todos;
+    }
   }
 
   // Si aún no se ejecutó supabase/cronometro.sql, la columna iniciada_at no existe:
@@ -4275,6 +4314,7 @@ const Clientes = {
     try {
       if (this.origenCalendario === 'pagina') await this.cargarCalendario();
       this.lista = (await Datos.clientes()).map(g => this.normalizar(g));
+      this._resumen = Sincronizar.resumenDe(this.lista);
       await this.cargarPresentaciones();
     } catch (e) {
       console.error(e);
@@ -4425,11 +4465,21 @@ const Clientes = {
   },
 
   // Relee el directorio en segundo plano (cambios de otras personas). No toca la vista Clientes abierta.
-  async refrescar() {
+  // Solo baja los clientes que cambiaron; la lectura completa queda para cada MINUTOS_RESINCRONIZACION.
+  async refrescar({ completa = false } = {}) {
     if (!this.cargada || this.error || this.editando || App.estado.vista === 'clientes') return false;
     try {
-      const lista = (await Datos.clientes()).map(g => this.normalizar(g));
-      if (JSON.stringify(lista) === JSON.stringify(this.lista)) return false;
+      const r = completa ? { completa: true } : await Sincronizar.tabla(CONFIG.TABLAS.clientes, this.lista, this._resumen, g => this.normalizar(g));
+      let lista;
+      if (r.completa) {
+        lista = (await Datos.clientes()).map(g => this.normalizar(g));
+        this._resumen = Sincronizar.resumenDe(lista);
+        if (JSON.stringify(lista) === JSON.stringify(this.lista)) return false;
+      } else {
+        this._resumen = r.resumen;
+        if (!r.cambio) return false;
+        lista = r.lista;
+      }
       this.lista = lista;
       this.pintar();
       return true;
@@ -7517,6 +7567,8 @@ const Escena3D = {
     const t0 = performance.now();
     const animar = ahora => {
       s.frame = requestAnimationFrame(animar);
+      // En el tema claro el lienzo está oculto (display: none): no se dibuja nada que no se vea.
+      if (document.hidden || document.documentElement.dataset.theme !== 'dark') return;
       s.k += (s.objetivo - s.k) * 0.05;
       // Dentro de la aplicación basta con 30 cuadros por segundo: ahorra batería.
       if (s.objetivo < 1 && Math.abs(s.objetivo - s.k) < 0.01 && (s.n++ & 1)) return;
@@ -7535,6 +7587,41 @@ const Escena3D = {
 // Flujo: un evento del usuario → una acción de App → Datos (Supabase o
 // demo) → App.render() vuelve a pintar la vista activa a partir del estado.
 // ═══════════════════════════════════════════════════════════════════
+
+// Sincronización incremental de una tabla con id y updated_at (tareas, clientes).
+const Sincronizar = {
+  // Resumen a partir de los datos ya cargados.
+  resumenDe(lista) {
+    let ultima = null;
+    for (const x of lista) if (x.updated_at && (!ultima || x.updated_at > ultima)) ultima = x.updated_at;
+    return { total: lista.length, ultima };
+  },
+
+  // Devuelve { cambio, lista, cambiadas, resumen } o { completa: true } si hay que leer todo.
+  async tabla(tabla, lista, previo, normalizar) {
+    if (typeof Datos.resumen !== 'function') return { completa: true, sinResumen: true };
+    const resumen = await Datos.resumen(tabla);
+    if (!resumen) return { completa: true, sinResumen: true };
+    if (!previo?.ultima || !resumen.ultima) return { completa: true, sinResumen: !resumen.ultima };
+    if (resumen.total === previo.total && resumen.ultima === previo.ultima && lista.length === resumen.total) return { cambio: false, resumen };
+    const filas = (await Datos.cambiadasDesde(tabla, previo.ultima)).map(normalizar);
+    if (filas.length > 500) return { completa: true };
+    const mapa = new Map(lista.map(x => [x.id, x]));
+    const cambiadas = [];
+    for (const f of filas) {
+      const p = mapa.get(f.id);
+      if (!p || p.updated_at !== f.updated_at) cambiadas.push({ nueva: f, previa: p });
+      mapa.set(f.id, f);
+    }
+    let borradas = 0;
+    if (mapa.size !== resumen.total) {
+      const ids = new Set(await Datos.ids(tabla));
+      for (const id of [...mapa.keys()]) if (!ids.has(id)) { mapa.delete(id); borradas++; }
+      if (mapa.size !== resumen.total) return { completa: true };
+    }
+    return { cambio: cambiadas.length > 0 || borradas > 0, lista: [...mapa.values()], cambiadas, resumen };
+  },
+};
 
 const App = {
   estado: {
@@ -7892,6 +7979,8 @@ const App = {
       colabs.sort((a, b) => a.nombre.localeCompare(b.nombre, 'es'));
       this.estado.colaboradores = colabs;
       this.estado.tareas = tareas;
+      this._resumenTareas = Sincronizar.resumenDe(tareas);
+      this._ultimaCompleta = Date.now();
       this.estado.errorCarga = null;
     } catch (e) {
       console.error(e);
@@ -7906,6 +7995,11 @@ const App = {
   _version: 0,            // sube con cada cambio local o remoto aplicado al estado
   _refrescando: false,
   _ultimoRefresco: 0,
+  // Cada SEGUNDOS_REFRESCO se pregunta solo "¿cambió algo?" (total y última modificación)
+  // y se bajan únicamente las tareas cambiadas. Leer todo completo queda para cada
+  // MINUTOS_RESINCRONIZACION, o cuando el resumen no cuadra.
+  _ultimaCompleta: 0,
+  _resumenTareas: null,
   async refrescar({ forzar = false } = {}) {
     // También en segundo plano: es lo que hace llegar los avisos con la pestaña abierta pero sin mirarla.
     if (!this.estado.perfil || this._refrescando) return;
@@ -7915,33 +8009,62 @@ const App = {
     const version = this._version;
     const perfil = this.estado.perfil;
     try {
-      const [colabs, tareas] = await Promise.all([Datos.colaboradores().catch(() => null), Datos.tareas()]);
-      // Si mientras tanto hubo cambios (propios o en tiempo real), estos datos ya son viejos.
-      if (version !== this._version || this.estado.perfil !== perfil) return;
-      let cambio = JSON.stringify(tareas) !== JSON.stringify(this.estado.tareas);
-      if (cambio) {
-        // Asignaciones y cambios de estado que no llegaron por tiempo real también avisan.
-        const previas = new Map(this.estado.tareas.map(t => [t.id, t]));
-        for (const t of tareas) {
-          const previa = previas.get(t.id);
-          if (!previa || previa.asignado_a !== t.asignado_a || previa.estado !== t.estado) Avisos.alCambiarRemoto(previa ? 'UPDATE' : 'INSERT', t, previa);
+      let completa = Date.now() - this._ultimaCompleta > CONFIG.MINUTOS_RESINCRONIZACION * 60000;
+      let r = null;
+      if (!completa) {
+        r = await Sincronizar.tabla(CONFIG.TABLAS.tareas, this.estado.tareas, this._resumenTareas, normalizarTarea);
+        // Sin updated_at (o modo demo) no hay incremental: se lee todo, pero no más de una vez cada 5 minutos.
+        if (r.completa) completa = !r.sinResumen || Date.now() - this._ultimaCompleta > 5 * 60000;
+      }
+      let cambio = false;
+      if (completa) {
+        const [colabs, tareas] = await Promise.all([Datos.colaboradores().catch(() => null), Datos.tareas()]);
+        if (version !== this._version || this.estado.perfil !== perfil) return;
+        this._ultimaCompleta = Date.now();
+        this._resumenTareas = Sincronizar.resumenDe(tareas);
+        if (JSON.stringify(tareas) !== JSON.stringify(this.estado.tareas)) {
+          const previas = new Map(this.estado.tareas.map(t => [t.id, t]));
+          this._avisarCambios(tareas.map(t => ({ nueva: t, previa: previas.get(t.id) })));
+          this.estado.tareas = tareas;
+          cambio = true;
         }
-        this.estado.tareas = tareas;
-        Avisos.revisar();
+        if (colabs?.length) {
+          if (!colabs.some(c => c.id === perfil.id)) colabs.push({ ...perfil });
+          colabs.sort((a, b) => a.nombre.localeCompare(b.nombre, 'es'));
+          if (JSON.stringify(colabs) !== JSON.stringify(this.estado.colaboradores)) { this.estado.colaboradores = colabs; cambio = true; }
+        }
+      } else if (!r.completa) {
+        // Si mientras tanto hubo cambios (propios o en tiempo real), estos datos ya son viejos.
+        if (version !== this._version || this.estado.perfil !== perfil) return;
+        this._resumenTareas = r.resumen;
+        if (r.cambio) {
+          this._avisarCambios(r.cambiadas);
+          this.estado.tareas = r.lista;
+          cambio = true;
+        }
       }
-      if (colabs?.length) {
-        if (!colabs.some(c => c.id === perfil.id)) colabs.push({ ...perfil });
-        colabs.sort((a, b) => a.nombre.localeCompare(b.nombre, 'es'));
-        if (JSON.stringify(colabs) !== JSON.stringify(this.estado.colaboradores)) { this.estado.colaboradores = colabs; cambio = true; }
-      }
+      if (cambio) Avisos.revisar();
       if (this.estado.errorCarga) { this.estado.errorCarga = null; cambio = true; }
-      if (await Clientes.refrescar()) cambio = true;
+      if (await Clientes.refrescar({ completa })) cambio = true;
       if (cambio || this._hoyPintado !== Util.hoyISO()) this.render();
     } catch (e) {
       console.warn('[refresco]', e.message);
     } finally {
       this._refrescando = false;
     }
+  },
+
+  // Asignaciones y cambios de estado que no llegaron por tiempo real también avisan.
+  _avisarCambios(lista) {
+    for (const { nueva, previa } of lista) {
+      if (!previa || previa.asignado_a !== nueva.asignado_a || previa.estado !== nueva.estado) Avisos.alCambiarRemoto(previa ? 'UPDATE' : 'INSERT', nueva, previa);
+    }
+  },
+
+  // Una importación de Excel llega como una ráfaga de cientos de eventos: los avisos se revisan una vez al final.
+  _revisarAvisosPronto() {
+    clearTimeout(this._temporizadorAvisos);
+    this._temporizadorAvisos = setTimeout(() => Avisos.revisar(), 1500);
   },
 
   async sincronizar() {
@@ -7995,7 +8118,7 @@ const App = {
       Avisos.alCambiarRemoto(evento, nueva, previa);
       // Se combina con la tarea conocida: el evento puede omitir columnas que no cambiaron.
       this._reemplazar(previa ? { ...previa, ...nueva } : nueva);
-      Avisos.revisar(); // una tarea nueva o reprogramada puede vencer hoy: no esperar al siguiente ciclo
+      this._revisarAvisosPronto(); // una tarea nueva o reprogramada puede vencer hoy: no esperar al siguiente ciclo
     }
     this._version++;
     this.render();
