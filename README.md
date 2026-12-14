@@ -196,6 +196,17 @@ Cada vez que alguien **crea, modifica o elimina un cliente** (a mano, al importa
 - **Claves**: se registra que se agregaron, cambiaron o borraron, pero **no su valor**, para que el registro no sea otra copia de las contraseñas.
 - Solo los administradores leen el registro y reciben los avisos. Nadie puede editarlo ni borrarlo desde la página: lo escribe un trigger de la base de datos.
 
+## Rendimiento
+
+Para no saturar Supabase, la página no vuelve a descargar todo cada minuto:
+
+- Cada `SEGUNDOS_REFRESCO` (60 s) solo pregunta **si algo cambió** (cuántas tareas y clientes hay y la última modificación: dos consultas de pocos bytes) y baja **únicamente** las filas cambiadas. Detecta también las borradas o las que dejaron de ser visibles.
+- La lectura completa de tareas, colaboradores y clientes queda como red de seguridad cada `MINUTOS_RESINCRONIZACION` (30 min).
+- Las ráfagas del tiempo real (por ejemplo, al importar un Excel) revisan los avisos una sola vez al final.
+- El fondo animado no se dibuja en el tema claro (allí está oculto) ni con la pestaña en segundo plano. Para apagarlo del todo: `FONDO_EN_APP: 0`.
+- Si `cdn.jsdelivr.net` no responde, la librería de Supabase se carga desde `unpkg.com`.
+- **Recomendado (una vez):** ejecuta [`supabase/rendimiento.sql`](supabase/rendimiento.sql) en el **SQL Editor**: crea los índices de esas consultas y hace que `tareas.updated_at` se actualice en cada cambio.
+
 ## Modo demo
 
 Abre la página con `?demo` al final de la dirección para probarla con datos de ejemplo guardados solo en el navegador.
